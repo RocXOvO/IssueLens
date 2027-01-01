@@ -8,7 +8,9 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import numpy.typing as npt
@@ -26,6 +28,9 @@ from semble.search import _search_semantic, search
 from semble.stats import save_search_stats
 from semble.types import CHUNKS_ADAPTER, CallType, Chunk, ContentType, IndexStats, SearchResult
 from semble.utils import is_git_url, resolve_sparse_model_name
+
+if TYPE_CHECKING:
+    from semble.locate.repo import RepoSymbols
 
 _GIT_CLONE_TIMEOUT = int(os.environ.get("SEMBLE_CLONE_TIMEOUT", 60))
 _DEFAULT_CONTENT: tuple[ContentType, ...] = (ContentType.CODE,)
@@ -336,6 +341,23 @@ class SembleIndex:
         )
         save_search_stats(results, CallType.SEARCH, self._file_sizes, max_snippet_lines)
         return results
+
+    @cached_property
+    def symbols(self) -> RepoSymbols:
+        """Functions of the repo, for locating issues and looking up callers. Python only.
+
+        :return: The repo's symbols, parsed on first use.
+        :raises ValueError: If the source files aren't available, as for git URLs and merged indexes.
+        """
+        from semble.locate.repo import RepoSymbols  # Imported here because semble.locate builds on semble.index.
+
+        if self._root is None or not self._root.is_dir():
+            raise ValueError("This needs the source files: pass the path of a single local checkout.")
+        return RepoSymbols(self._root, self._language_files("python"), self.model)
+
+    def _language_files(self, language: str) -> set[str]:
+        """Return the indexed files of a language."""
+        return {self.chunks[i].file_path for i in self._language_mapping.get(language, ())}
 
     @classmethod
     def load_from_disk(cls: type[SembleIndex], path: Path | str) -> SembleIndex:

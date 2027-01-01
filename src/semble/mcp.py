@@ -17,6 +17,7 @@ from pydantic import Field
 from semble.cache import is_index_current, save_index_to_cache
 from semble.index import SembleIndex
 from semble.index.dense import load_model
+from semble.locate.repo import RepoSymbols, format_callers, format_locations
 from semble.types import ContentType
 from semble.utils import format_results, is_git_url, resolve_chunk
 from semble.version import __version__
@@ -28,6 +29,8 @@ _REPO_DESCRIPTION = (
     "search, or a list of them to search several repos at once. Indexes are cached after the first call, "
     "so repeat queries are fast. Multi-repo results prefix file_path with the repo name."
 )
+
+_CHECKOUT_DESCRIPTION = "Path of a local checkout. Python files only; git URLs aren't supported here."
 
 _CACHE_MAX_SIZE = 10  # Max number of cached indexes to keep in memory
 _CACHE_IDLE_TIMEOUT = float(
@@ -59,6 +62,16 @@ async def _get_index(repo: str | list[str], cache: _IndexCache, content: Sequenc
     return cache.get_merged(list(zip(repos, indexes)))
 
 
+async def _get_symbols(repo: str, cache: _IndexCache) -> RepoSymbols:
+    """Return the symbols of a local checkout, reporting problems to the client."""
+    if is_git_url(repo):  # Before cloning it: the clone is deleted after indexing, but the files are needed here.
+        raise ToolError(f"This tool needs the path of a local checkout. Got: {repo!r}")
+    try:
+        return (await _get_one_index(repo, cache, (ContentType.CODE,))).symbols
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
 def _resolve_content_selection(
     content: ContentSelection | None, default_content: Sequence[ContentType]
 ) -> tuple[ContentType, ...]:
@@ -80,6 +93,8 @@ def create_server(cache: _IndexCache, default_content: Sequence[ContentType] = (
             "Call `search` once with a focused query, it returns the file path and exact line. "
             "Navigate directly to that file at the given line; do not grep for the same content. "
             "Use `find_related` to discover similar code elsewhere in the same repo. "
+            "For a bug report, pass its full text to `locate_issue` instead of searching for parts of it. "
+            "Use `find_callers` before changing a function's behavior or signature. "
             "When working in a local project, pass the project root as `repo`. "
             "For remote repos, pass an explicit https:// URL. Never guess or infer URLs."
         ),
@@ -150,8 +165,8 @@ def create_server(cache: _IndexCache, default_content: Sequence[ContentType] = (
     ) -> str:
         """Find code similar to a known location.
 
-        Useful for discovering all implementations of an interface, all callers of a function,
-        or all tests for a class. Use after `search` when you need related code beyond the primary result.
+        Useful for discovering other implementations of an interface or tests for a class. Use after `search` when
+        you need related code beyond the primary result. For the callers of a function, use `find_callers`.
         Pass `file_path` and `line` from a prior search result.
         """
         selected_content = _resolve_content_selection(content, default_content)
@@ -171,7 +186,48 @@ def create_server(cache: _IndexCache, default_content: Sequence[ContentType] = (
         label = f"Chunks related to {file_path}:{line}"
         return json.dumps(format_results(label, results, max_snippet_lines, index.sources), ensure_ascii=False)
 
+    _add_symbol_tools(server, cache)
     return server
+
+
+def _add_symbol_tools(server: MCPServer, cache: _IndexCache) -> None:
+    """Register the tools that work on functions instead of chunks."""
+
+    @server.tool()
+    async def locate_issue(
+        issue: Annotated[
+            str, Field(description="Full text of the issue or bug report, title first, including any traceback.")
+        ],
+        repo: Annotated[str, Field(description=_CHECKOUT_DESCRIPTION)],
+        top_k: Annotated[int, Field(description="Number of functions and files to return.", ge=1)] = 10,
+    ) -> str:
+        """Rank the functions and files that an issue is most likely about.
+
+        Pass the issue as written: error messages, tracebacks, file links and code examples all help.
+        `evidence` lists what supports a result, strongest first. Results with `location` or `mention` are named in the
+        issue itself; the others only read similarly, so check them before editing.
+        """
+        symbols = await _get_symbols(repo, cache)
+        result = await asyncio.to_thread(lambda: symbols.locate_index.locate(issue, top_k=top_k))
+        return json.dumps(format_locations(result), ensure_ascii=False)
+
+    @server.tool()
+    async def find_callers(
+        name: Annotated[
+            str, Field(description="Function, method or class name, optionally qualified, e.g. `QuerySet.filter`.")
+        ],
+        repo: Annotated[str, Field(description=_CHECKOUT_DESCRIPTION)],
+    ) -> str:
+        """List the functions that call a Python function, method or class, including tests.
+
+        Calls are resolved statically across files. A call through a variable of unknown type is only found if the
+        method name is rare, so search for the literal name as well before removing or renaming something.
+        """
+        symbols = await _get_symbols(repo, cache)
+        found = await asyncio.to_thread(symbols.callers, name)
+        if not found:
+            return json.dumps({"error": f"No Python function, method or class named {name!r}."}, ensure_ascii=False)
+        return json.dumps(format_callers(name, found), ensure_ascii=False)
 
 
 async def serve(

@@ -31,6 +31,8 @@ _CLI_DISPATCH_ARGS = frozenset(
     {
         "search",
         "find-related",
+        "locate",
+        "callers",
         "file-types",
         "install",
         "uninstall",
@@ -228,6 +230,49 @@ def _run_find_related(
     _maybe_save_index(parts)
 
 
+def _print_symbol_lines(rows: list[dict], indent: str = "") -> None:
+    """Print one clickable path:line per symbol."""
+    for row in rows:
+        evidence = f"  [{', '.join(row['evidence'])}]" if "evidence" in row else ""
+        print(f"{indent}{row['file_path']}:{row['start_line']}-{row['end_line']}  {row['symbol']}{evidence}")
+
+
+def _run_locate(path: str, issue_file: str, top_k: int, output_format: str) -> None:
+    """Handle the `locate` subcommand."""
+    from semble.locate.repo import format_locations
+
+    try:
+        issue = sys.stdin.read() if issue_file == "-" else Path(issue_file).read_text(encoding="utf-8")
+    except OSError as e:
+        print(f"Can't read the issue: {e}", file=sys.stderr)
+        sys.exit(1)
+    index, parts = _load_index([path], [ContentType.CODE])
+    out = format_locations(index.symbols.locate_index.locate(issue, top_k=top_k))
+    if output_format == "json":
+        _print_results(out, output_format)
+    else:
+        _print_symbol_lines(out["functions"])
+        print("\nFiles:", *(row["file_path"] for row in out["files"]), sep="\n")
+    _maybe_save_index(parts)
+
+
+def _run_callers(path: str, name: str, output_format: str) -> None:
+    """Handle the `callers` subcommand."""
+    from semble.locate.repo import format_callers
+
+    index, parts = _load_index([path], [ContentType.CODE])
+    out = format_callers(name, index.symbols.callers(name))
+    if output_format == "json":
+        _print_results(out, output_format)
+    elif not out["definitions"]:
+        print(f"No Python function, method or class named {name!r}.")
+    else:
+        for definition in out["definitions"]:
+            _print_symbol_lines([definition])
+            _print_symbol_lines(definition["callers"], indent="  <- ")
+    _maybe_save_index(parts)
+
+
 def _cached_index_paths(cache_folder: Path) -> Iterator[Path]:
     """Yield index folders in the cache that sit under a sha256 cache key."""
     return (path for path in cache_folder.glob("*/index*") if _SHA_256_REGEX.match(path.parent.name))
@@ -292,6 +337,29 @@ def _run_clear(clear_type: _CLEAR_CHOICE) -> None:
         _clear_orphans(cache_folder)
 
 
+def _add_symbol_commands(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    """Add the subcommands that work on functions instead of chunks."""
+    locate_p = sub.add_parser("locate", help="Find the Python functions a GitHub issue or bug report is about.")
+    locate_p.add_argument("issue", help="File with the issue, title on the first line, or - to read it from stdin.")
+    callers_p = sub.add_parser("callers", help="List the functions that call a Python function, method or class.")
+    callers_p.add_argument("name", help="Name, optionally qualified, e.g. filter or QuerySet.filter.")
+    for p in (locate_p, callers_p):
+        p.add_argument("path", nargs="?", default=".", help="Local repo (default: current directory).")
+        p.add_argument("--format", choices=["json", "text"], default="json", help="Output format (default: json).")
+    locate_p.add_argument("-k", "--top-k", type=int, default=10, help="Number of functions and files (default: 10).")
+
+
+def _run_symbol_command(args: argparse.Namespace) -> None:
+    """Handle the subcommands added by _add_symbol_commands."""
+    if is_git_url(args.path):  # Before cloning it: the clone is deleted after indexing, but the files are needed here.
+        print(f"This command needs a local checkout. Got: {args.path}", file=sys.stderr)
+        sys.exit(1)
+    if args.command == "locate":
+        _run_locate(args.path, args.issue, args.top_k, args.format)
+    else:
+        _run_callers(args.path, args.name, args.format)
+
+
 def _cli_main() -> None:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
     parser = argparse.ArgumentParser(prog="semble")
@@ -313,6 +381,8 @@ def _cli_main() -> None:
     related_p.add_argument("file_path", help="File path as shown in search results.")
     related_p.add_argument("line", type=int, help="Line number (1-indexed).")
     _add_query_args(related_p)
+
+    _add_symbol_commands(sub)
 
     file_types_p = sub.add_parser("file-types", help="List the file extensions indexed per content type.")
     file_types_p.add_argument(
@@ -381,6 +451,8 @@ def _cli_main() -> None:
             args.max_snippet_lines,
             args.format,
         )
+    elif args.command in ("locate", "callers"):
+        _run_symbol_command(args)
     elif args.command == "find-related":
         _run_find_related(
             args.path,
